@@ -1,0 +1,27 @@
+
+version: "3.9"
+
+services:
+  db:
+    image: timescale/timescaledb:latest-pg14
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: dtwin
+      POSTGRES_USER: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - db_data:/var/lib/postgresql/data
+
+  backend:
+    build: .
+    container_name: digital_twin_backend
+    depends_on:
+      - db
+    ports:
+      - "5000:5000"
+    volumes:
+      - ./static:/app/static
+
+volumes:
+  db_data:

@@ -1,0 +1,328 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <title>Digital Twin Feeder — In-Browser Simulation</title>
+  <script src="https://cdn.plot.ly/plotly-latest.min.js"></script>
+  <style>
+    body { font-family: Inter, "Segoe UI", Tahoma, sans-serif; margin: 16px; color: #111; }
+    h1 { font-size: 20px; margin-bottom: 6px; }
+    .row { display:flex; gap: 12px; }
+    .col { flex:1; min-width: 300px; }
+    #controls { margin-bottom: 12px; display:flex; gap:12px; align-items:center; flex-wrap:wrap;}
+    label { font-size:13px; }
+    .small { font-size:12px; color:#444; }
+    #info { margin-top:12px; background:#f8f9fb; padding:10px; border-radius:6px; font-size:13px; }
+    table { border-collapse: collapse; width:100%; font-size:13px; }
+    th, td { border: 1px solid #ddd; padding:6px; text-align:right; }
+    th { background:#f2f4f7; text-align:center; }
+    .btn { background:#1976d2; color:white; border:none; padding:8px 12px; border-radius:4px; cursor:pointer; }
+    .btn.gray { background:#666; }
+    .indicator { font-weight:600; margin-left:8px; }
+  </style>
+</head>
+<body>
+  <h1>Digital Twin Feeder — Simulasi In-browser (Feeder Radial 10 Bus)</h1>
+  <div class="small">Model sederhana: tegangan drop ohmik (magnitude), arus dari daya aktif, data sintetis 30 hari hourly. Gunakan untuk demo tugas.</div>
+
+  <div id="controls">
+    <button id="startBtn" class="btn">Start Simulation</button>
+    <button id="pauseBtn" class="btn gray">Pause</button>
+
+    <label>Speed:
+      <select id="speed">
+        <option value="0.05">x20 (fast)</option>
+        <option value="0.2" selected>x5</option>
+        <option value="1">x1 (real-time)</option>
+      </select>
+    </label>
+
+    <label>Noise σ_P (%):
+      <input id="noise" type="range" min="0" max="20" value="2"/> <span id="noiseVal">2%</span>
+    </label>
+
+    <label>R_per_km (Ω/km):
+      <input id="rval" type="range" min="0.01" max="1.0" step="0.01" value="0.20"/> <span id="rvalVal">0.20</span>
+    </label>
+
+    <label>Peak feeder (kW):
+      <input id="peak" type="number" value="2000" style="width:90px"/> 
+    </label>
+
+    <button id="exportBtn" class="btn">Export CSV</button>
+  </div>
+
+  <div class="row">
+    <div class="col">
+      <div id="totalPlot" style="height:320px;"></div>
+      <div id="currentsPlot" style="height:260px;"></div>
+    </div>
+    <div class="col">
+      <div id="voltProfile" style="height:420px;"></div>
+      <div id="metrics" style="height:150px; margin-top:8px; padding:8px; background:#fff; border-radius:6px; border:1px solid #eee;">
+        <div><b>Snapshot</b> <span id="snapTs"></span></div>
+        <div class="small">Total kW: <span id="snapTotal"></span> kW</div>
+        <div class="small">MAPE (model vs synthetic V_ll): <span id="mapeV">-</span> %</div>
+        <div class="small">R_per_km used: <span id="usedR"></span> Ω/km</div>
+      </div>
+    </div>
+  </div>
+
+  <h3>Data table (last snapshot)</h3>
+  <div style="max-height:260px; overflow:auto;">
+    <table id="dataTable">
+      <thead><tr><th>Bus</th><th>kW</th><th>A (phase)</th><th>V_ll (V)</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+
+  <div id="info">
+    <b>Asumsi & Persamaan (singkat):</b>
+    <ul>
+      <li>Feeder radial, N = 10 bus, panjang L = 2.0 km; tegangan nominal V<sub>LL</sub>=400 V (fase ≈230 V).</li>
+      <li>Arus fase: <code>I_i = P_i·1000 / (√3 · V_LL · pf)</code>, pf = 0.95.</li>
+      <li>R kumulatif sampai bus i: <code>R_cum,i = R_per_km · (i · L/N)</code>.</li>
+      <li>Tegangan fase aproks: <code>Vφ_i = Vφ_nom − I_downstream · R_cum,i</code>, lalu V_LL,i = √3·Vφ_i.</li>
+    </ul>
+    <div><b>Contoh perhitungan (ilustrasi):</b> Jika P=300 kW → I ≈ 456 A; jika R_cum=0.04 Ω → ΔVφ≈18.2 V ⇒ V_LL ≈ 367 V (drop ≈8.3%).</div>
+    <div style="margin-top:6px;">Gunakan tombol <i>Export CSV</i> untuk mengunduh dataset simulasi (CSV) yang dapat dimasukkan ke laporan.</div>
+  </div>
+
+<script>
+/* ===== Parameters & generator (JS) =====
+   - Generate 30 days hourly = 720 data points
+   - daily_profile: bimodal (morning, evening)
+*/
+const N_BUS = 10;
+const FEEDER_L_KM = 2.0;
+let R_per_km = parseFloat(document.getElementById('rval').value);
+let PF = 0.95;
+let V_LL_NOM = 400.0;            // V (line-to-line)
+let V_PHASE_NOM = V_LL_NOM / Math.sqrt(3);
+let peakDefault = parseFloat(document.getElementById('peak').value);
+
+function daily_profile(hour) {
+  const morning = Math.exp(-0.5 * Math.pow((hour - 8)/2.5,2));
+  const evening = Math.exp(-0.5 * Math.pow((hour - 18)/3.0,2));
+  const baseline = 0.3;
+  return baseline + 1.8 * (0.6*morning + 0.4*evening);
+}
+
+function generateDataset(days=30, peak_kw=2000, seed=42, noise_pct=2.0) {
+  // deterministic-ish PRNG
+  let randState = seed;
+  function randn() { // Box-Muller
+    randState = (randState * 9301 + 49297) % 233280;
+    let u = randState / 233280;
+    // simple pseudo-random gaussian using Marsaglia polar? use u in [0,1)
+    // but simpler: transform uniform to small noise
+    return (Math.random()-0.5)*2;
+  }
+
+  const steps = days * 24;
+  const start = new Date();
+  start.setUTCHours(0,0,0,0);
+  let data = [];
+  // bus weights (upstream heavier)
+  const weights = Array.from({length:N_BUS}, (_,i)=> 1.0 - 0.4*i/(N_BUS-1));
+  const ws = weights.map(w => w / weights.reduce((a,b)=>a+b,0));
+  for (let t=0; t<steps; t++) {
+    let time = new Date(start.getTime() + t * 3600*1000);
+    let hour = time.getUTCHours();
+    let profile = daily_profile(hour);
+    if (time.getUTCDay()>=5) profile *= 0.85;
+    profile *= (1 + 0.05 * (randn()*0.2)); // small random
+    let scaled_total = 300 + ( (profile - 0.3) / (2.1 - 0.3) ) * (peak_kw - 300);
+    scaled_total *= (1 + 0.02*(randn()*0.2));
+    // per-bus distribution
+    let bus_kw = ws.map(w => Math.max(0, scaled_total * w * (1 + 0.15*(randn()*0.2))));
+    // normalize
+    const sum_kw = bus_kw.reduce((a,b)=>a+b,0) || 1;
+    bus_kw = bus_kw.map(x => x * scaled_total / sum_kw);
+    // apply noise_pct on power if desired (measurement noise)
+    const noise_factor = 1 + (noise_pct/100.0) * (randn()*0.7);
+    bus_kw = bus_kw.map(x => x * noise_factor);
+    // compute currents and voltages
+    const bus_A = bus_kw.map(p => p * 1000.0 / (Math.sqrt(3) * V_LL_NOM * PF));
+    const R_seg = R_per_km * (FEEDER_L_KM / N_BUS);
+    const R_cum = Array.from({length:N_BUS}, (_,i) => R_seg*(i+1));
+    const I_down = Array.from({length:N_BUS}, (_,i) => bus_A.slice(i).reduce((a,b)=>a+b,0));
+    const V_phase_bus = I_down.map((Idown,i)=> V_PHASE_NOM - Idown * R_cum[i]);
+    const V_ll_bus = V_phase_bus.map(vp => vp * Math.sqrt(3));
+    data.push({ ts: time.toISOString(), total_kw: scaled_total,
+               bus_kw: bus_kw, bus_A: bus_A, bus_Vll: V_ll_bus});
+  }
+  return data;
+}
+
+/* ===== Simulation state & UI hooks ===== */
+let dataset = generateDataset(30, peakDefault, 42, parseFloat(document.getElementById('noise').value));
+let tIndex = 0;
+let simInterval = null;
+let playSpeed = parseFloat(document.getElementById('speed').value);
+let paused = true;
+
+// Update UI labels
+document.getElementById('noise').addEventListener('input', e=>{
+  document.getElementById('noiseVal').innerText = e.target.value + '%';
+});
+document.getElementById('rval').addEventListener('input', e=>{
+  document.getElementById('rvalVal').innerText = parseFloat(e.target.value).toFixed(2);
+  R_per_km = parseFloat(e.target.value);
+  document.getElementById('usedR').innerText = R_per_km.toFixed(3);
+});
+document.getElementById('peak').addEventListener('change', e=>{
+  const newPeak = parseFloat(e.target.value) || 2000;
+  dataset = generateDataset(30, newPeak, 42, parseFloat(document.getElementById('noise').value));
+  tIndex = 0;
+  redrawAll();
+});
+
+// Start / Pause handlers
+document.getElementById('startBtn').addEventListener('click', ()=>{
+  if (!paused) return;
+  paused = false;
+  runSimulation();
+});
+document.getElementById('pauseBtn').addEventListener('click', ()=>{
+  paused = true;
+  if (simInterval) clearInterval(simInterval);
+});
+
+// Speed change
+document.getElementById('speed').addEventListener('change', e=>{
+  playSpeed = parseFloat(e.target.value);
+  if (!paused) { if (simInterval) clearInterval(simInterval); runSimulation(); }
+});
+
+// Noise slider -> regenerate dataset (small)
+document.getElementById('noise').addEventListener('change', e=>{
+  const noise = parseFloat(e.target.value);
+  dataset = generateDataset(30, parseFloat(document.getElementById('peak').value), 42, noise);
+  tIndex = 0;
+  redrawAll();
+});
+
+// Export CSV
+document.getElementById('exportBtn').addEventListener('click', ()=>{
+  downloadCSV(dataset);
+});
+
+// Utility: convert dataset to CSV and download
+function downloadCSV(data) {
+  const headers = ["timestamp","total_kw"].concat(
+    Array.from({length:N_BUS}, (_,i)=>`bus_${i+1}_kw`))
+    .concat(Array.from({length:N_BUS}, (_,i)=>`bus_${i+1}_A`))
+    .concat(Array.from({length:N_BUS}, (_,i)=>`bus_${i+1}_Vll`));
+  let lines = [headers.join(",")];
+  data.forEach(row=>{
+    const vals = [row.ts, row.total_kw.toFixed(6)];
+    row.bus_kw.forEach(x=>vals.push(x.toFixed(6)));
+    row.bus_A.forEach(x=>vals.push(x.toFixed(6)));
+    row.bus_Vll.forEach(x=>vals.push(x.toFixed(6)));
+    lines.push(vals.join(","));
+  });
+  const blob = new Blob([lines.join("\n")], {type:'text/csv'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = 'synthetic_distribution_loads.csv';
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+/* ===== Plotly initial plots ===== */
+let totalTrace = { x:[] , y:[], mode:'lines', name:'Total kW' };
+let totalLayout = { title:'Total Feeder Load (kW)', xaxis:{title:'Time'}, yaxis:{title:'kW'}};
+Plotly.newPlot('totalPlot', [totalTrace], totalLayout, {responsive:true});
+
+let currentsLayout = { title:'Bus Currents (A)', xaxis:{title:'Bus'}, yaxis:{title:'A'}};
+let currentsTrace = { x: Array.from({length:N_BUS},(_,i)=>`B${i+1}`), y:Array(N_BUS).fill(0), type:'bar', name:'I_phase' };
+Plotly.newPlot('currentsPlot', [currentsTrace], currentsLayout);
+
+let voltLayout = { title:'Voltage Profile (V_ll) — last snapshot', xaxis:{title:'Bus'}, yaxis:{title:'V (V)'}};
+let voltTrace = { x: Array.from({length:N_BUS},(_,i)=>`B${i+1}`), y:Array(N_BUS).fill(V_LL_NOM), type:'bar' };
+Plotly.newPlot('voltProfile', [voltTrace], voltLayout);
+
+/* ===== Simulation loop & redraw code ===== */
+function computeModelForRow(row, R_km) {
+  // recompute model using current R_per_km
+  const bus_kw = row.bus_kw;
+  const bus_A = bus_kw.map(p => p * 1000.0 / (Math.sqrt(3)*V_LL_NOM*PF));
+  const R_seg = R_km * (FEEDER_L_KM / N_BUS);
+  const R_cum = Array.from({length:N_BUS}, (_,i) => R_seg*(i+1));
+  const I_down = Array.from({length:N_BUS}, (_,i) => bus_A.slice(i).reduce((a,b)=>a+b,0));
+  const V_phase_bus = I_down.map((Idown,i)=> V_PHASE_NOM - Idown * R_cum[i]);
+  const V_ll_bus = V_phase_bus.map(vp => vp * Math.sqrt(3));
+  return {bus_A: bus_A, bus_Vll: V_ll_bus};
+}
+
+function runSimulation() {
+  if (simInterval) clearInterval(simInterval);
+  // step interval in ms; speed factor: lower means faster playback
+  const baseInterval = 200; // ms between frames
+  const interval = Math.max(20, baseInterval * playSpeed); 
+  simInterval = setInterval(()=>{
+    redrawStep();
+    if (paused) { clearInterval(simInterval); simInterval = null; }
+  }, interval);
+}
+
+function redrawAll() {
+  // clear and redraw full timeseries (initial)
+  totalTrace.x = dataset.map(d=>d.ts);
+  totalTrace.y = dataset.map(d=>d.total_kw);
+  Plotly.react('totalPlot', [totalTrace], totalLayout);
+  // update first snapshot
+  tIndex = 0;
+  updateSnapshot(0);
+}
+
+function redrawStep() {
+  // advance index and update trace tail
+  tIndex = (tIndex + 1) % dataset.length;
+  // append to total trace (rolling window)
+  totalTrace.x.push(dataset[tIndex].ts);
+  totalTrace.y.push(dataset[tIndex].total_kw);
+  // limit length to 200 for performance
+  if (totalTrace.x.length > 400) { totalTrace.x.shift(); totalTrace.y.shift(); }
+  Plotly.update('totalPlot', {x:[totalTrace.x], y:[totalTrace.y]});
+  updateSnapshot(tIndex);
+}
+
+function updateSnapshot(idx) {
+  const row = dataset[idx];
+  // compute model with current R_per_km
+  const model = computeModelForRow(row, R_per_km);
+  // update volt bar
+  Plotly.restyle('voltProfile', 'y', [row.bus_Vll]);
+  // update currents bar (use model currents)
+  Plotly.restyle('currentsPlot', 'y', [model.bus_A]);
+  // update metrics + table
+  document.getElementById('snapTs').innerText = row.ts;
+  document.getElementById('snapTotal').innerText = row.total_kw.toFixed(2);
+  document.getElementById('usedR').innerText = R_per_km.toFixed(3);
+  // compute MAPE for V (model VS synthetic V)
+  const Vtrue = row.bus_Vll;
+  const Vmodel = model.bus_Vll;
+  const mape = 100 * (Vtrue.reduce((s,v,i)=> s + Math.abs((v - Vmodel[i]) / v), 0) / Vtrue.length);
+  document.getElementById('mapeV').innerText = mape.toFixed(2);
+  // fill table
+  const tbody = document.querySelector('#dataTable tbody');
+  tbody.innerHTML = '';
+  for (let i=0; i<N_BUS; i++) {
+    const tr = document.createElement('tr');
+    const bus = document.createElement('td'); bus.innerText = `Bus ${i+1}`; bus.style.textAlign='center';
+    const kw = document.createElement('td'); kw.innerText = row.bus_kw[i].toFixed(3);
+    const A = document.createElement('td'); A.innerText = row.bus_A[i].toFixed(3);
+    const Vll = document.createElement('td'); Vll.innerText = row.bus_Vll[i].toFixed(2);
+    tr.appendChild(bus); tr.appendChild(kw); tr.appendChild(A); tr.appendChild(Vll);
+    tbody.appendChild(tr);
+  }
+}
+
+/* Initialize plot with dataset */
+redrawAll();
+
+</script>
+</body>
+</html>
